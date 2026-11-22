@@ -1,4 +1,5 @@
 import os, sys
+import tempfile
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__))))
 
@@ -38,8 +39,7 @@ class MSGMVC(nn.Module):
         # 实验中保证每个视角的embed_dims的维度相等
         self.embed_dims = args.embed_dim
         self.z_dim = self.embed_dims[0]
-        self.unique_center = torch.zeros((self.n_clusters, self.z_dim))
-        #self.unique_center = None
+        self.register_buffer("unique_center", torch.zeros(self.n_clusters, self.z_dim))
         self.args = args
         decoder_dim = encoder_dim[::-1]
         self.encoders = nn.ModuleList(
@@ -55,59 +55,63 @@ class MSGMVC(nn.Module):
         self.cluster_layers = nn.ModuleList(
             [ClusteringLayer(self.n_clusters, self.z_dim) for i in range(len(self.view_shape))]
         )
-        self.best_indice = {
-            'acc': 0.0,
-            'nmi': 0.0,
-            'ari': 0.0,
-            'pur': 0.0,
-            'sil': -2.0
-        }
     
     def forward(self, x, is_pretrain = False):
         zis = [self.encoders[i](x[i]) for i in range(len(x))]
         reconstructed_x = [self.decoders[i](zis[i]) for i in range(len(x))]
         if is_pretrain == True:
             return reconstructed_x
-        cluster_sp = [self.cluster_layers[i](zis[i]) for i in range(len(x))]
+        cluster_features = zis
+        if self.args.normalize and getattr(self.args, "normalize_cluster_inputs", False):
+            cluster_features = [F.normalize(z, dim=1) for z in zis]
+        cluster_sp = [layer(z) for layer, z in zip(self.cluster_layers, cluster_features)]
         return zis, reconstructed_x, cluster_sp
 
-    def update_best_indice(self, new_indice): 
-        for key in self.best_indice.keys():
-            if self.best_indice[key] < new_indice[key]:
-                self.best_indice = new_indice
-                return True
-            elif self.best_indice[key] > new_indice[key]:
-                return False
-        return False
-    
+    @staticmethod
+    def _save_checkpoint(payload, path):
+        # Publish a complete checkpoint even if training is interrupted during a write.
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path) or ".", delete=False) as tmp:
+            try:
+                torch.save(payload, tmp)
+                tmp.close()
+                os.replace(tmp.name, path)
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+
     def save_pretrain_model(self):
-        torch.save({
+        self._save_checkpoint({
             "encoders": self.encoders.state_dict(),
-            "decoders": self.decoders.state_dict()
+            "decoders": self.decoders.state_dict(),
         }, self.args.pretrain_weights)
 
-    def save_model(self):
-        torch.save({
+    def save_model(self, epoch, metrics):
+        self._save_checkpoint({
             "model": self.state_dict(),
+            "selection": {
+                "epoch": epoch,
+                "metrics": metrics,
+                "normalize": self.args.normalize,
+                "input_scaling": getattr(self.args, "input_scaling", "none"),
+                "input_power": getattr(self.args, "input_power", 1.0),
+                "raw_views": getattr(self.args, "raw_views", False),
+                "loss_weights": {name: getattr(self.args, name) for name in
+                                 ("dg_weight", "contrastive_weight_row", "contrastive_weight_column")},
+            },
         }, self.args.weights)
-    
+
     def load_pretrain_model(self, device):
         checkpoint = torch.load(self.args.pretrain_weights, map_location=device)
         self.encoders.load_state_dict(checkpoint["encoders"])
         self.decoders.load_state_dict(checkpoint["decoders"])
-        self.encoders.to(device)
-        self.decoders.to(device)
-
-    # def load_model(self, device):
-    #     # torch.serialization.add_safe_globals([MIMVC])
-    #     self = torch.load(self.args.weights, map_location=device, weights_only=False)
-    #     self.to(device)
-    #     self.eval()  # 如果是推理用
-    #     return self
 
     def load_model(self, device):
         checkpoint = torch.load(self.args.weights, map_location=device)
-        self.load_state_dict(checkpoint["model"])
-        self.to(device)
-        self.eval()  # 如果是推理用
+        state = checkpoint["model"]
+        self.has_saved_centers = "unique_center" in state
+        if not self.has_saved_centers:
+            state["unique_center"] = self.unique_center
+        self.load_state_dict(state)
+        self.eval()
+        self.selection = checkpoint.get("selection", {})
         return self

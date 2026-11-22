@@ -1,384 +1,199 @@
 import numpy as np
-from time import time
-import Nmetrics
-import matplotlib.pyplot as plt
-import random
-from dataset import MultiViewDataset
-import yaml
-from box import Box
-import string
-import cupy as cp
-from cuml.cluster import KMeans as cuKMeans
-from sklearn.cluster import KMeans as skKMeans
+from scipy.optimize import linear_sum_assignment
+from sklearn.cluster import KMeans
+from threadpoolctl import threadpool_limits
 import torch
-from torch.utils.data import DataLoader
-from models.MSGMVC import MSGMVC
-import cupy as cp
-import torch.nn as nn
-from torch.utils.dlpack import to_dlpack
-from torch.utils.dlpack import from_dlpack
-import Nmetrics
-from util import enhance_distribution, student_distribution, plot_tsne
-from sklearn.preprocessing import normalize
-from sklearn.metrics import calinski_harabasz_score,silhouette_score, silhouette_samples
 import torch.nn.functional as F
-import os
+from torch.utils.data import DataLoader
 
-def minmax_scale_tensor(x: torch.Tensor, eps=1e-12):
-    x_min = x.min(dim=0, keepdim=True).values
-    x_max = x.max(dim=0, keepdim=True).values
-    return (x - x_min) / (x_max - x_min + eps)
+import Nmetrics
+from loss import mimvc_loss
+from util import enhance_distribution, student_distribution
 
 
-class Trainer():
-    def __init__(
-        self,
-        pre_data_loader,
-        data_loader,
-        model,
-        pre_opt,
-        opt,
-        scheduler,
-        loss_fn,
-        device,
-        args,
-    ):
-        self.pre_data_loader = pre_data_loader    
-        self.data_loader = data_loader
-        self.dataset = data_loader.dataset
+METRICS = ("acc", "nmi", "ari", "pur")
+
+
+def format_metrics(metrics):
+    return ", ".join(f"{name.upper()}={metrics[name]:.5f}" for name in METRICS)
+
+
+def is_better(candidate, previous, targets=None):
+    def rank(metrics):
+        passes = all(round(100 * metrics[key], 2) > target for key, target in (targets or {}).items())
+        return (passes, *(metrics[key] for key in METRICS))
+    return previous is None or rank(candidate) > rank(previous)
+
+
+class Trainer:
+    def __init__(self, model, dataset, args, device):
         self.model = model
-        self.pre_opt = pre_opt
-        self.opt = opt
-        self.scheduler = scheduler
-        self.loss_fn = loss_fn
-        self.device = device
+        self.dataset = dataset
         self.args = args
-        self.n_clusters = self.dataset.get_num_clusters()
-        self.dims = self.dataset.get_views()
-        self.views = len(self.dims)
-        self.seed = args.seed
-    
-    def pre_train(self):
-        self.model.train()
-        pre_train_epoch = self.args.pretrain_epochs   
-        crit = nn.MSELoss()
-        for i in range(pre_train_epoch):
-            loss_sum = [0.0] * self.views
-            print(f'epoch: {i + 1}')
-            for x, _, _ in self.pre_data_loader:
-                x = [xi.to(self.device) for xi in x]
-                self.pre_opt.zero_grad()    
-                reconstructed_x = self.model(x, is_pretrain = True)
-                losses = [crit(x[v], reconstructed_x[v]) for v in range(len(x))]
-                loss = sum(losses)
-                loss.backward()
-                self.pre_opt.step()
-                for view in range(self.views):
-                    loss_sum[view] += losses[view].item()
+        self.device = device
+        self.views = model.view
+        self.y_true = dataset.y.cpu().numpy()
+        self.view_data = [x.to(device) for x in dataset.x]
+        self.selection_targets = getattr(args, "selection_targets_pct", None)
 
-            loss_total = sum(loss_sum) / self.views
-            loss_sum = [loss_total] + loss_sum
-            for view in range(len(loss_sum)):
-                loss_sum[view] = loss_sum[view] / len(self.pre_data_loader)
-            print(f'loss: {loss_sum}')
-            print()
+    def batch(self, indices):
+        indices = torch.as_tensor(indices, device=self.device)
+        return [x.index_select(0, indices) for x in self.view_data], indices
+
+    def loader(self, batch_size, shuffle=False):
+        return DataLoader(range(len(self.dataset)), batch_size=batch_size, shuffle=shuffle,
+                          collate_fn=self.batch, num_workers=0,
+                          generator=torch.Generator().manual_seed(self.args.seed))
+
+    def pre_train(self):
+        loader = self.loader(self.args.pre_batch_size, shuffle=True)
+        params = list(self.model.encoders.parameters()) + list(self.model.decoders.parameters())
+        optimizer = torch.optim.Adam(params, lr=self.args.pre_lr)
+        self.model.train()
+        for epoch in range(1, self.args.pretrain_epochs + 1):
+            sums = np.zeros(self.views)
+            for x, _ in loader:
+                optimizer.zero_grad()
+                reconstructed = self.model(x, is_pretrain=True)
+                losses = [F.mse_loss(output, target) for output, target in zip(reconstructed, x)]
+                sum(losses).backward()
+                optimizer.step()
+                sums += [loss.item() for loss in losses]
+            print(f"Pretrain epoch: {epoch}, loss: {(sums / len(loader)).tolist()}")
         self.model.save_pretrain_model()
 
-    def extract_features(self):
-        '''
-        提取整体数据的特征, 用于聚类
-        '''
-        features_list = [[] for i in range(self.views)]
-        data_loader = DataLoader(self.dataset, batch_size = 1024, shuffle = False, num_workers = 0)
+    @torch.no_grad()
+    def extract_features(self, normalize):
         self.model.eval()
-        with torch.no_grad():
-            for x, _, _ in data_loader:
-                for i, xi in enumerate(x):
-                    z = self.model.encoders[i](xi.to(self.device))
-                    features_list[i].append(z.detach())
-
-        features = [torch.cat(f, dim = 0) for f in features_list]
-        self.model.train()
+        batches = [[] for _ in range(self.views)]
+        for x, _ in self.loader(1024):
+            for encoder, xi, parts in zip(self.model.encoders, x, batches):
+                parts.append(encoder(xi))
+        features = [torch.cat(parts) for parts in batches]
+        if normalize:
+            features = [F.normalize(f, dim=1) for f in features]
         return features
 
+    def fit_centers(self, features):
+        # Parallel floating-point reductions can change both KMeans labels and centers.
+        with threadpool_limits(limits=1):
+            clustering = KMeans(n_clusters=self.model.n_clusters, init="k-means++",
+                                n_init=getattr(self.args, "kmeans_n_init", 100), random_state=self.args.seed)
+            clustering.fit(features.detach().contiguous().cpu().numpy())
+        return torch.from_numpy(clustering.cluster_centers_).to(self.device)
 
-    def view_sp_cluster(self):
-        y_preds = []
-        centers = []
-        features = self.extract_features()
-        if self.args.normalize == 1:
-            features = [F.normalize(f, p = 2, dim = 1) for f in features]
-        # features = [minmax_scale_tensor(f) for f in features]
+    @staticmethod
+    def assignments(features, centers):
+        return torch.cat([
+            enhance_distribution(student_distribution(batch, centers))
+            for batch in features.split(1024)
+        ])
 
-        # cuml k-means on gpu 
-        # for view in range(self.views):
-        #     kmeans = cuKMeans(n_clusters=self.n_clusters, init = 'scalable-k-means++', n_init=100, random_state = self.seed)
-        #     t = features[view]
-        #     t = t.contiguous().float()
-        #     feature_cp = cp.fromDlpack(to_dlpack(t))
-        #     y_pred_cp = (kmeans.fit_predict(feature_cp))
-        #     y_preds.append(from_dlpack(y_pred_cp.toDlpack()).to(self.device))
-        #     cc = kmeans.cluster_centers_
-        #     centers.append(from_dlpack(cc.toDlpack()).float().to(self.device))
-        
+    def score(self, assignments):
+        labels = assignments.argmax(dim=1).cpu().numpy()
+        metrics = {k: float(getattr(Nmetrics, k)(self.y_true, labels)) for k in METRICS}
+        return labels, metrics
 
-        # sklearn k-means on cpu
-        for view in range(self.views):
-            kmeans = skKMeans(n_clusters=self.n_clusters, init = 'k-means++', n_init=100, random_state = self.seed)
-            t = features[view].contiguous().float()
-            x = t.detach().cpu().numpy()
-            y_pred_np = kmeans.fit_predict(x)
-            y_pred = torch.from_numpy(y_pred_np).to(self.device)
-            y_preds.append(y_pred)
-            cc = torch.from_numpy(kmeans.cluster_centers_).float().to(self.device)  # (K, D)
-            centers.append(cc)
+    def match_centers(self, centers, assignments, reference):
+        # KMeans IDs have no inherent ordering. Match memberships, never class labels.
+        k = len(centers)
+        pairs = (reference.argmax(1) * k + assignments.argmax(1)).cpu().numpy()
+        overlap = np.bincount(pairs, minlength=k*k).reshape(k, k)
+        _, order = linear_sum_assignment(-overlap)
+        order = torch.as_tensor(order, device=centers.device)
+        return centers.index_select(0, order), assignments.index_select(1, order)
 
-        return y_preds, centers, features
+    @torch.no_grad()
+    def update_clusters(self, epoch, best_metrics):
+        features = self.extract_features(self.args.normalize)
+        fused = torch.stack(features).mean(0)
+        new_centers = self.fit_centers(fused)
+        targets = self.assignments(fused, new_centers)
+        align = getattr(self.args, "align_cluster_ids", False)
+        if epoch == 0:
+            for feature, layer in zip(features, self.model.cluster_layers):
+                centers = self.fit_centers(feature)
+                if align:
+                    centers, _ = self.match_centers(centers, self.assignments(feature, centers), targets)
+                layer.clusters.copy_(centers)
+        else:
+            old_targets = self.assignments(fused, self.model.unique_center)
+            if align:
+                new_centers, targets = self.match_centers(new_centers, targets, old_targets)
+        labels, metrics = self.score(targets)
+        selected_centers = new_centers
+        # Compare the training centers with a fresh fit on these exact encoder weights.
+        if epoch > 0:
+            old_labels, old_metrics = self.score(old_targets)
+            if is_better(old_metrics, metrics, self.selection_targets):
+                labels, metrics = old_labels, old_metrics
+                selected_centers = self.model.unique_center
 
-    def unique_cluster(self):
-        y_pred = []
-        features = self.extract_features()
-        if self.args.normalize == 1:
-            features = [F.normalize(f, p = 2, dim = 1) for f in features]
-        # z = sum(w * f for w, f in zip(weight, features))
-        z = sum(features) / len(features)
-        # z = F.normalize(z, p=2, dim=1)
+        winner = None
+        if is_better(metrics, best_metrics, self.selection_targets):
+            self.model.unique_center.copy_(selected_centers)
+            self.model.save_model(epoch, metrics)
+            best_metrics = metrics
+            winner = labels
+        # The next training interval always uses the refreshed pseudo-labels.
+        self.model.unique_center.copy_(new_centers)
+        return targets, best_metrics, winner
 
-        # cuml k-means on gpu
-        # kmeans = cuKMeans(n_clusters=self.n_clusters, init = 'scalable-k-means++', n_init=100, random_state = self.seed)
-        # t = z.contiguous().float()
-        # t_cp = cp.fromDlpack(to_dlpack(t))
-        # y_pred_cp = (kmeans.fit_predict(t_cp))
-        # y_pred.append(from_dlpack(y_pred_cp.toDlpack()).to(self.device))
-        # cc = kmeans.cluster_centers_
-        # center = from_dlpack(cc.toDlpack()).float().to(self.device)
-
-        # sklearn k-means on cpu
-        kmeans = cuKMeans(n_clusters=self.n_clusters, init = 'k-means++', n_init=100, random_state = self.seed)
-        t = z.contiguous().float()
-        t_np = t.detach().cpu().numpy()
-        y_pred_np = (kmeans.fit_predict(t_np))
-        y_pred = [torch.from_numpy(y_pred_np).to(self.device)]
-        cc = kmeans.cluster_centers_
-        center = torch.from_numpy(kmeans.cluster_centers_).float().to(self.device)
-
-        return y_pred, center, z
-
-    def init_sp_cluster_centers(self, centers):
-        self.model.eval()
-        with torch.no_grad():
-            for view in range(self.views):
-                self.model.cluster_layers[view].clusters.copy_(centers[view])
-                self.model.cluster_layers[view].clusters.grad = None
-    
-    def evaluate_sp_cluster(self, y_pred_k, centers, features):
-        '''
-        评估各个视角的聚类结果
-        '''
-        # y_pred_k, centers, features = self.view_sp_cluster()
-        y_pred_k = [y_pred_k[i].cpu().numpy() for i in range(self.views)]
-        y_pred_list = [[] for i in range(self.views)]
-        y_true = self.dataset.y.cpu().numpy()
-        # self.init_sp_cluster_centers(centers)
-        self.model.eval()
-        with torch.no_grad():
-            for view in range(self.views):
-                for i in range(0, len(self.dataset), 1024):
-                    features_batch = features[view][i:i+1024]
-                    q = self.model.cluster_layers[view](features_batch)
-                    q = enhance_distribution(q)
-                    y_pred_list[view].append(torch.argmax(q, dim = 1))
-        
-        y_pred = [torch.cat(f, dim = 0).cpu().numpy() for f in y_pred_list]
-        for view in range(self.views):
-            acc = Nmetrics.acc(y_true, y_pred[view])
-            nmi = Nmetrics.nmi(y_true, y_pred[view])
-            ari = Nmetrics.ari(y_true, y_pred[view])
-            pur = Nmetrics.pur(y_true, y_pred[view])
-            # sil = silhouette_score(features[view].cpu().numpy(), y_pred[view])
-            print(f'View: {view + 1}, acc: {acc:.5f}, nmi: {nmi:.5f}, ari: {ari:.5f}, pur: {pur:.5f}')
-        self.model.train()
-        # print()        
-
-    def evaluate_unique_cluster_views(self, y_pred_k, centers, features):
-        '''
-        评估各个视角的聚类结果
-        '''
-        # y_pred_k, centers, features = self.view_sp_cluster()
-        y_pred_list = []
-        q_list = [[] for i in range(self.views)]
-        y_true = self.dataset.y.cpu().numpy()
-        # self.init_sp_cluster_centers(centers)
-        self.model.eval()
-        with torch.no_grad():
-            for view in range(self.views):
-                for i in range(0, len(self.dataset), 1024):
-                    features_batch = features[view][i:i+1024]
-                    q = self.model.cluster_layers[view](features_batch)
-                    q = enhance_distribution(q)
-                    q_list[view].append(q)
-        q_stacked = [torch.cat(f, dim = 0) for f in q_list]
-        q_stacked = torch.stack(q_stacked, dim=0)   # [v, N, K]
-        avg_q = q_stacked.mean(dim = 0)
-        y_pred = torch.argmax(avg_q, dim = 1)
-        y_pred = y_pred.cpu().numpy()
-        acc = Nmetrics.acc(y_true, y_pred)
-        nmi = Nmetrics.nmi(y_true, y_pred)
-        ari = Nmetrics.ari(y_true, y_pred)
-        pur = Nmetrics.pur(y_true, y_pred)
-        print(f'Unique: acc: {acc:.5f}, nmi: {nmi:.5f}, ari: {ari:.5f}, pur: {pur:.5f}')
-        self.model.train()
-        indices = {
-            'acc': acc,
-            'nmi': nmi,
-            'ari': ari,
-            'pur': pur
-        }
-        return indices        
-
-    def evaluate_unique_cluster(self, y_pred_k, center, features):
-        '''
-        评估各个视角的聚类结果
-        '''
-        # y_pred_k, center, features = self.unique_cluster()
-        # center = torch.tensor(center).to(self.device)
-        y_pred_k = y_pred_k[0].cpu().numpy()
-        y_pred_list = []
-        y_true = self.dataset.y.cpu().numpy()
-        # self.model.unique_center = center
-        self.model.eval()
-        with torch.no_grad():
-            for i in range(0, len(self.dataset), 1024):
-                features_batch = features[i:i+1024]
-                q = student_distribution(features_batch, self.model.unique_center)
-                q = enhance_distribution(q)
-                y_pred_list.append(torch.argmax(q, dim = 1))
-        y_pred = torch.cat(y_pred_list, dim = 0).cpu().numpy()
-        acc = Nmetrics.acc(y_true, y_pred)
-        nmi = Nmetrics.nmi(y_true, y_pred)
-        ari = Nmetrics.ari(y_true, y_pred)
-        pur = Nmetrics.pur(y_true, y_pred)
-        # sil = silhouette_score(features.cpu().numpy(), y_pred)
-        print(f'Unique: acc: {acc:.5f}, nmi: {nmi:.5f}, ari: {ari:.5f}, pur: {pur:.5f}')
-        self.model.train()
-        indices = {
-            'acc': acc,
-            'nmi': nmi,
-            'ari': ari,
-            'pur': pur,
-        }
-        return indices
-
-    def train(self):
-        self.model.eval()
-        with torch.no_grad():
-            y_pred_sp, centers_sp, features_sp =  self.view_sp_cluster()
-            y_pred_uq, centers_uq, features_uq = self.unique_cluster()
-            self.model.unique_center = centers_uq
-            cluster_unique_assign = student_distribution(features_uq, self.model.unique_center)
-            cluster_unique_assign = enhance_distribution(cluster_unique_assign)
-            # 更新公共的聚类质心和每个视角的聚类质心
-            self.init_sp_cluster_centers(centers_sp)
-            self.evaluate_sp_cluster(y_pred_sp, centers_sp, features_sp)    
-            new_indices = self.evaluate_unique_cluster(y_pred_uq, centers_uq, features_uq)
-            # new_indices = self.evaluate_unique_cluster_views(y_pred_sp, centers_sp, features_sp)
-            is_updated =  self.model.update_best_indice(new_indices)
-            print('Best Indicators: ACC=%.5f, NMI=%.5f, ARI=%.5f, PUR = %.5f' % 
-                        (self.model.best_indice['acc'], self.model.best_indice['nmi'],self.model.best_indice['ari'],self.model.best_indice['pur']))
-            if is_updated is True and self.args.save is True:
-                print('saving model to:', self.args.weights)
-                self.model.save_model()
-
-
-        for i in range(self.args.epochs):
-            print(f'epoch: {i + 1}')
+    def train(self, best_metrics=None):
+        args = self.args
+        check_interval = args.check_interval
+        if min(args.update_interval, check_interval) < 1 or args.epochs < 0:
+            raise ValueError("Intervals must be positive and epochs must be nonnegative")
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=args.lr)
+        loader = self.loader(args.batch_size, shuffle=True)
+        targets, best_metrics, best_labels = self.update_clusters(0, best_metrics)
+        for epoch in range(1, args.epochs + 1):
             self.model.train()
-            # 评估一下预训练的结果，同时初始化质心，评估不涉及到后续的训练
-            # 评估一下全局的聚类结果，评估不涉及到后续的训练
-            # 更新自监督聚类标签
-            losses_sum = [0.0] * self.views
-            for x, y, idx in self.data_loader:
-                x = [xi.to(self.device) for xi in x]
-                self.opt.zero_grad()    
-                features, reconstructed_x, cluster_sp_assign = self.model(x, is_pretrain = False)
-                if self.args.normalize == 1:
-                    features = [F.normalize(f, p = 2, dim = 1) for f in features]
-                z = torch.stack(features, dim=0).mean(0)
-                reconstructed_z = [self.model.generator[view](z) for view in range(self.views)]
-                # reconstructed_z = self.model.generator(z)
-                #with torch.no_grad():
-                losses = self.loss_fn(
-                    x = x,
-                    z = z,
-                    features = features,
-                    reconstructed_x = reconstructed_x,
-                    reconstructed_z = reconstructed_z,
-                    cluster_unique_assign = cluster_unique_assign[idx], 
-                    cluster_sp_assign = cluster_sp_assign,
-                    args = self.args
-                )
-                loss = sum(losses) / self.views
-                for view in range(self.views):
-                    losses_sum[view] += losses[view]
-                loss.backward()
-                self.opt.step()
-            
-            loss_total = sum(losses_sum) / self.views
-            losses_sum = [loss_total] + losses_sum
-            for view in range(len(losses_sum)):
-                losses_sum[view] = losses_sum[view].item() / len(self.data_loader)
-            print(f'loss: {losses_sum}')
+            sums = np.zeros(self.views)
+            for x, idx in loader:
+                optimizer.zero_grad()
+                features, reconstructed, assignments = self.model(x)
+                if args.normalize:
+                    features = [F.normalize(f, dim=1) for f in features]
+                z = torch.stack(features).mean(0)
+                generated = [generator(z) for generator in self.model.generator]
+                losses = mimvc_loss(x, z, features, reconstructed, generated,
+                                    targets[idx], assignments, args)
+                (sum(losses) / self.views).backward()
+                optimizer.step()
+                sums += [loss.item() for loss in losses]
 
-            # 更新公共的聚类质心和每个视角的聚类质心，并且评估结果
-            if (i + 1) % self.args.update_interval == 0:
-                print('更新聚类质心')
-                self.model.eval()
+            if epoch % args.update_interval == 0 or epoch == args.epochs:
+                means = sums / len(loader)
+                print(f"epoch: {epoch}")
+                print(f"loss: {[float(means.mean()), *means.tolist()]}")
+                targets, best_metrics, labels = self.update_clusters(epoch, best_metrics)
+                if labels is not None:
+                    best_labels = labels
+            elif epoch % check_interval == 0:
                 with torch.no_grad():
-                    # y_pred_sp, centers_sp, features_sp =  self.view_sp_cluster()
-                    y_pred_uq, centers_uq, features_uq = self.unique_cluster()
-                    # self.model.unique_center = self.args.m * self.model.unique_center + (1 - self.args.m) * centers_uq
-                    self.model.unique_center = centers_uq
-                    cluster_unique_assign = student_distribution(features_uq, self.model.unique_center)
-                    cluster_unique_assign = enhance_distribution(cluster_unique_assign)
-                    # 更新公共的聚类质心和每个视角的聚类质心
-                    
-                    # self.update_sp_cluster_centers(centers_sp)
-                    # self.evaluate_sp_cluster(y_pred_sp, centers_sp, features_sp)    
-                    new_indices = self.evaluate_unique_cluster(y_pred_uq, centers_uq, features_uq)
-                    # new_indices = self.evaluate_unique_cluster_views(y_pred_sp, centers_sp, features_sp)
-                    is_updated =  self.model.update_best_indice(new_indices)
-                    print('Best Indicators: ACC=%.5f, NMI=%.5f, ARI=%.5f, PUR = %.5f' % 
-                        (self.model.best_indice['acc'], self.model.best_indice['nmi'],self.model.best_indice['ari'],self.model.best_indice['pur']))
-                    if is_updated is True and self.args.save is True:
-                        print('saving model to:', self.args.weights)
-                        self.model.save_model()
-            
-            # 评估聚类结果
-            elif (i + 1) % self.args.cluster_interval == 0 and i != 0:
-                self.model.eval()
-                with torch.no_grad():
-                    # y_pred_sp, centers_sp, features_sp =  self.view_sp_cluster()
-                    y_pred_uq, centers_uq, features_uq = self.unique_cluster()
-                    self.evaluate_sp_cluster(y_pred_sp, centers_sp, features_sp)    
-                    # new_indices = self.evaluate_unique_cluster(y_pred_uq, centers_uq, features_uq)
-                    # new_indices = self.evaluate_unique_cluster_views(y_pred_sp, centers_sp, features_sp)
-                    is_updated =  self.model.update_best_indice(new_indices)
-                    print('Best Indicators: ACC=%.5f, NMI=%.5f, ARI=%.5f, PUR = %.5f' % 
-                        (self.model.best_indice['acc'], self.model.best_indice['nmi'],self.model.best_indice['ari'],self.model.best_indice['pur']))
-                    if is_updated is True and self.args.save is True:
-                        print('saving model to:', self.args.weights)
-                        self.model.save_model()
-            # self.scheduler.step()
-            print()
-    
+                    fused = torch.stack(self.extract_features(args.normalize)).mean(0)
+                    labels, metrics = self.score(self.assignments(fused, self.model.unique_center))
+                    if is_better(metrics, best_metrics, self.selection_targets):
+                        self.model.save_model(epoch, metrics)
+                        best_metrics, best_labels = metrics, labels
+        return best_metrics, best_labels
+
+    @torch.no_grad()
     def test(self):
-        self.model = self.model.load_model(self.device)
-        self.model.eval()
-        y_pred_uq, centers_uq, features_uq = self.unique_cluster()
-        self.model.unique_center = centers_uq
-        cluster_unique_assign = student_distribution(features_uq, self.model.unique_center)
-        cluster_unique_assign = enhance_distribution(cluster_unique_assign)
-        self.evaluate_unique_cluster(y_pred_uq, centers_uq, features_uq)
-        fig_dir = os.path.join(self.args.save_dir, self.args.dataset + '.pdf')
-        plot_tsne(features_uq.cpu().numpy(), y_pred_uq[0].cpu().numpy(), fig_dir, self.args.seed)
-        is_pause = 1
+        self.model.load_model(self.device)
+        metadata = self.model.selection
+        if metadata.get("raw_views", False) != self.dataset.raw_views:
+            raise ValueError("Raw view setting differs from the selected checkpoint")
+        if "input_scaling" in metadata:
+            if (self.dataset.input_scaling, self.dataset.input_power) != (metadata["input_scaling"], metadata["input_power"]):
+                raise ValueError("Dataset preprocessing differs from the selected checkpoint")
+        normalize = metadata.get("normalize", self.args.normalize)
+        fused = torch.stack(self.extract_features(normalize)).mean(0)
+        if not self.model.has_saved_centers:
+            # Older checkpoints did not serialize their fitted centers.
+            print("Legacy checkpoint: reconstructing missing centers with seeded KMeans")
+            self.model.unique_center.copy_(self.fit_centers(fused))
+        if "epoch" in metadata:
+            print(f"Selected epoch {metadata['epoch']}, weights {metadata['loss_weights']}")
+        return self.score(self.assignments(fused, self.model.unique_center))

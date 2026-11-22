@@ -1,0 +1,3 @@
+Testing YTF10 on cuda:0 from ./results/YTF10/model_final.pth
+Selected epoch 222, weights {'dg_weight': 0.001, 'contrastive_weight_row': 0.005, 'contrastive_weight_column': 0.005}
+Final: ACC=0.87499, NMI=0.88676, ARI=0.84342, PUR=0.88444

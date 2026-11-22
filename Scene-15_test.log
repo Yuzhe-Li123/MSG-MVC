@@ -1,0 +1,3 @@
+Testing Scene-15 on cuda:0 from ./results/Scene-15/model_final.pth
+Selected epoch 386, weights {'dg_weight': 0.01, 'contrastive_weight_row': 0.001, 'contrastive_weight_column': 0.001}
+Final: ACC=0.48161, NMI=0.47476, ARI=0.31255, PUR=0.54582

@@ -1,0 +1,3 @@
+Testing BDGP on cuda:0 from ./results/BDGP/model_final.pth
+Selected epoch 500, weights {'dg_weight': 0.01, 'contrastive_weight_row': 0.001, 'contrastive_weight_column': 0.001}
+Final: ACC=0.99320, NMI=0.97697, ARI=0.98312, PUR=0.99320

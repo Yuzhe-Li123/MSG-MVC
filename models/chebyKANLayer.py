@@ -44,17 +44,15 @@ class ChebyKANLinear(nn.Module):
             mask = torch.bernoulli(torch.full((x.shape[0], x.shape[1], 1), 1 - self.drop_prob, device=x.device))
             x = x * mask  # 样条输出后掩码，无需缩放（样条均值为0）
 
-        # 计算切比雪夫插值（拆分 einsum 以便应用DropKANpa）
-        x_coeff = torch.einsum("bid,iod->bio", x, self.cheby_coeffs)  # 先聚合度数维度
-
-        # 应用DropKANpa（post-activation掩码）
         if self.training and self.drop_type == 'dropkanpa':
+            x_coeff = torch.einsum("bid,iod->bio", x, self.cheby_coeffs)
             mask = torch.bernoulli(torch.full((x_coeff.shape[0], x_coeff.shape[1], 1), 1 - self.drop_prob, device=x.device))
             x_coeff = x_coeff * mask
-            x_coeff = x_coeff / (1 - self.drop_prob + self.epsilon)  # 缩放以保持期望
-
-        # 从求和改为均值（根据第一篇论文的改进）
-        y = x_coeff.sum(dim=1) / self.inputdim  # 除以输入维度得到均值
+            x_coeff = x_coeff / (1 - self.drop_prob + self.epsilon)
+            y = x_coeff.sum(dim=1) / self.inputdim
+        else:
+            # Contract both summed axes without allocating [batch, input, output].
+            y = torch.einsum("bid,iod->bo", x, self.cheby_coeffs) / self.inputdim
         y = y.view(-1, self.outdim)
 
         if self.post_mul:

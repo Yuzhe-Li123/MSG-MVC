@@ -1,0 +1,3 @@
+Testing MSRC on cuda:0 from ./results/MSRC/model_final.pth
+Selected epoch 100, weights {'dg_weight': 0.01, 'contrastive_weight_row': 0.001, 'contrastive_weight_column': 0.001}
+Final: ACC=0.90952, NMI=0.83290, ARI=0.80258, PUR=0.90952

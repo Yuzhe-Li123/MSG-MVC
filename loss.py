@@ -1,26 +1,6 @@
-import numpy as np
-from time import time
-import Nmetrics
-import matplotlib.pyplot as plt
-import random
-from dataset import MultiViewDataset
-import yaml
-from box import Box
-import string
-import cupy as cp
-from cuml.cluster import KMeans as cuKMeans
 import torch
-from torch.utils.data import DataLoader
-from models.MSGMVC import MSGMVC
-import cupy as cp
 import torch.nn as nn
-from torch.utils.dlpack import to_dlpack
-from torch.utils.dlpack import from_dlpack
-import Nmetrics
-from util import enhance_distribution, student_distribution
-from sklearn.preprocessing import normalize
 import torch.nn.functional as F
-import math
 
 def contrastive_loss_row(y_true: torch.Tensor,
                            y_pred: torch.Tensor,
@@ -138,4 +118,3 @@ def mimvc_loss(
         loss_v = w[0] * losses_sic[v] + w[1] * losses_rci[v] + w[2] * losses_cca_row[v] + w[3] * losses_cca_column[v] 
         loss.append(loss_v)
     return loss
-

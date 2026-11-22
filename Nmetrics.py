@@ -27,25 +27,9 @@ def acc(y_true, y_pred):
     row_ind, col_ind = linear_assignment(w.max() - w)
     return sum([w[i, j] for i, j in zip(row_ind, col_ind)]) * 1.0 / y_pred.size
 
-# def pur(y_true, y_pred):
-#     # y_true: 真实标签
-#     # y_pred: 聚类结果（或预测标签）
-#     contingency_matrix = confusion_matrix(y_true, y_pred)
-#     return np.sum(np.amax(contingency_matrix, axis=0)) / np.sum(contingency_matrix)
-
 def pur(y_true, y_pred):
-    y_voted_labels = np.zeros(y_true.shape)
-    labels = np.unique(y_true)
-    ordered_labels = np.arange(labels.shape[0])
-    for k in range(labels.shape[0]):
-        y_true[y_true==labels[k]] = ordered_labels[k]
-    labels = np.unique(y_true)
-    bins = np.concatenate((labels, [np.max(labels)+1]), axis=0)
-
-    for cluster in np.unique(y_pred):
-        hist, _ = np.histogram(y_true[y_pred==cluster], bins=bins)
-        winner = np.argmax(hist)
-        y_voted_labels[y_pred==cluster] = winner
-
-    purity = accuracy_score(y_true, y_voted_labels)
-    return purity
+    _, classes = np.unique(y_true, return_inverse=True)
+    _, clusters = np.unique(y_pred, return_inverse=True)
+    counts = np.zeros((clusters.max() + 1, classes.max() + 1), dtype=np.int64)
+    np.add.at(counts, (clusters, classes), 1)
+    return counts.max(axis=1).sum() / len(classes)

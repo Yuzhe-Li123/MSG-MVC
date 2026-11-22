@@ -1,0 +1,3 @@
+Testing Caltech-5V on cuda:0 from ./results/Caltech-5V/model_final.pth
+Selected epoch 450, weights {'dg_weight': 0.01, 'contrastive_weight_row': 0.001, 'contrastive_weight_column': 0.001}
+Final: ACC=0.93071, NMI=0.86312, ARI=0.85492, PUR=0.93071
